@@ -15,9 +15,12 @@ export default function RootLayout({ children }: { children: ReactNode }) {
             <h1 className="text-lg font-semibold tracking-tight text-slate-50">
               IPL Auction Simulator
             </h1>
-            <span className="text-xs text-slate-400">
-              No login · Local session only
-            </span>
+            <div className="flex flex-col items-end gap-1 text-xs text-slate-400">
+              <span>No login · Local session only</span>
+              <span className="text-[11px] text-slate-500">
+                Made by <span className="font-medium text-slate-200">chay</span>
+              </span>
+            </div>
           </header>
           <main className="flex-1">{children}</main>
         </div>
