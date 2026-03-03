@@ -16,7 +16,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
               IPL Auction Simulator
             </h1>
             <div className="flex flex-col items-end gap-1 text-xs text-slate-400">
-              <span>No login · Local session only</span>
+              <span>MADE BY CHAY</span>
               <span className="text-[11px] text-slate-500">
                 Made by <span className="font-medium text-slate-200">chay</span>
               </span>
