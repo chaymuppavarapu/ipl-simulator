@@ -8,6 +8,8 @@ export interface Room {
   squad_size: number;
   timer_seconds: number;
   current_player_id: string | null;
+   current_bid?: number | null;
+   current_bid_team_id?: string | null;
   bid_end_time: string | null;
   created_at: string;
 }
@@ -28,6 +30,10 @@ export interface Player {
   role: "BAT" | "BOWL" | "AR" | "WK";
   set_no?: number | null;
   set_code?: string | null;
+  overall_rating?: number | null;
+  country?: string | null;
+  capped_status?: string | null;
+  is_sold?: boolean | null;
   batting_rating: number;
   bowling_rating: number;
   fielding_rating: number;

@@ -10,6 +10,7 @@ import {
   Room,
   Team
 } from "@/lib/types";
+import AuctionRules from "@/components/AuctionRules";
 
 type Mode = "unknown" | "owner" | "spectator";
 
@@ -52,6 +53,7 @@ export default function RoomPage() {
   const [loadingTeamPick, setLoadingTeamPick] = useState<string | null>(null);
   const [startingAuction, setStartingAuction] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [showRules, setShowRules] = useState(true);
 
   // Initial guard: if no name in query and no local session, send home.
   useEffect(() => {
@@ -241,6 +243,7 @@ export default function RoomPage() {
     if (!room) return;
     if (!controlledTeamId) return; // only actual participants can start
     if (selectedCount < 2) return;
+    if (showRules) return; // must acknowledge rules first
 
     setError(null);
     setStartingAuction(true);
@@ -303,6 +306,13 @@ export default function RoomPage() {
                 : "Waiting to pick a team"}
             </span>
           </p>
+          <button
+            type="button"
+            onClick={() => setShowRules(true)}
+            className="mt-1 text-[11px] text-emerald-400 underline-offset-2 hover:underline"
+          >
+            View rules
+          </button>
         </div>
       </section>
 
@@ -417,6 +427,14 @@ export default function RoomPage() {
           )}
         </div>
       </section>
+
+      {showRules && (
+        <AuctionRules
+          onAcknowledge={() => {
+            setShowRules(false);
+          }}
+        />
+      )}
     </div>
   );
 }

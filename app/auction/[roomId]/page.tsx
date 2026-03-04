@@ -33,6 +33,10 @@ function readLocalSession(): LocalSession | null {
   }
 }
 
+function currentRoomTimerSeconds(room: Room | null): number {
+  return room?.timer_seconds ?? 30;
+}
+
 // Helper to pick next player by base-price slabs:
 // 2.0 Cr first, then 1.5, 1.0, 0.75, 0.5, 0.3, then any others by highest price.
 function pickNextByBasePrice(allPlayers: Player[], usedIds: Set<string>): Player | null {
@@ -53,6 +57,55 @@ function pickNextByBasePrice(allPlayers: Player[], usedIds: Set<string>): Player
   // Fallback: highest base price remaining, random among that group
   let maxPrice = Math.max(...remaining.map((p) => Number(p.base_price)));
   const top = remaining.filter((p) => Number(p.base_price) === maxPrice);
+  return top[Math.floor(Math.random() * top.length)] ?? null;
+}
+
+function pickNextByPriceThenRole(allPlayers: Player[]): Player | null {
+  const remaining = allPlayers.filter((p) => !p.is_sold);
+  if (!remaining.length) return null;
+
+  const slabs = [2.0, 1.5, 1.0, 0.75, 0.5, 0.3];
+  const roleOrderBySlab: Record<string, Array<Player["role"]>> = {
+    "2": ["BAT", "WK", "AR", "BOWL"],
+    "1.5": ["BAT", "AR", "WK", "BOWL"],
+    "1": ["BAT", "WK", "AR", "BOWL"],
+    "0.75": ["BAT", "WK", "AR", "BOWL"],
+    "0.5": ["BAT", "WK", "AR", "BOWL"],
+    "0.3": ["BAT", "WK", "AR", "BOWL"]
+  };
+
+  const within = (price: number, p: Player) =>
+    Math.abs(Number(p.base_price) - price) < 0.001;
+
+  for (const slab of slabs) {
+    const inSlab = remaining.filter((p) => within(slab, p));
+    if (!inSlab.length) continue;
+
+    const roleOrder = roleOrderBySlab[String(slab)] ?? [
+      "BAT",
+      "WK",
+      "AR",
+      "BOWL"
+    ];
+
+    for (const role of roleOrder) {
+      const group = inSlab.filter((p) => p.role === role);
+      if (group.length) {
+        return group[Math.floor(Math.random() * group.length)] ?? null;
+      }
+    }
+
+    return inSlab[Math.floor(Math.random() * inSlab.length)] ?? null;
+  }
+
+  // Fallback: highest base price remaining, and apply role ordering within that price.
+  const maxPrice = Math.max(...remaining.map((p) => Number(p.base_price)));
+  const top = remaining.filter((p) => Number(p.base_price) === maxPrice);
+  const fallbackRoleOrder: Array<Player["role"]> = ["BAT", "WK", "AR", "BOWL"];
+  for (const role of fallbackRoleOrder) {
+    const group = top.filter((p) => p.role === role);
+    if (group.length) return group[Math.floor(Math.random() * group.length)] ?? null;
+  }
   return top[Math.floor(Math.random() * top.length)] ?? null;
 }
 
@@ -238,14 +291,7 @@ export default function AuctionPage() {
 
       if (!allPlayers) return;
 
-      const { data: used } = await supabase
-        .from("team_players")
-        .select("player_id, team_id")
-        .in("team_id", teamIds)
-        .returns<TeamPlayer[]>();
-
-      const usedIds = new Set((used ?? []).map((tp) => tp.player_id));
-      const next = pickNextByBasePrice(allPlayers, usedIds);
+      const next = pickNextByPriceThenRole(allPlayers);
       if (!next) {
         // No more players → mark finished.
         await supabase
@@ -266,6 +312,8 @@ export default function AuctionPage() {
         .from("rooms")
         .update({
           current_player_id: next.id,
+          current_bid: Number(next.base_price),
+          current_bid_team_id: null,
           bid_end_time: bidEnd
         })
         .eq("id", currentRoom.id);
@@ -424,47 +472,58 @@ export default function AuctionPage() {
     if (!currentRoom.current_player_id || finalizing) return;
     setFinalizing(true);
     try {
-      const { data: latestBids } = await supabase
-        .from("bids")
+      // Claim finalization so only ONE client advances the player.
+      const { data: claimed, error: claimErr } = await supabase
+        .from("rooms")
+        .update({ bid_end_time: null })
+        .eq("id", roomId)
+        .eq("bid_end_time", currentRoom.bid_end_time)
         .select("*")
-        .eq("room_id", roomId)
-        .eq("player_id", currentRoom.current_player_id)
-        .order("amount", { ascending: false })
-        .order("created_at", { ascending: true })
-        .limit(1)
-        .returns<Bid[]>();
+        .maybeSingle<Room>();
 
-      const winningBid = latestBids && latestBids.length ? latestBids[0] : null;
+      if (claimErr || !claimed) {
+        return; // another client already finalized
+      }
 
-      if (winningBid) {
-        const winningTeam = roomTeams.find((t) => t.id === winningBid.team_id);
+      const winningTeamId = claimed.current_bid_team_id ?? null;
+      const winningAmount =
+        claimed.current_bid != null ? Number(claimed.current_bid) : null;
+
+      if (winningTeamId && winningAmount != null) {
+        const winningTeam = roomTeams.find((t) => t.id === winningTeamId);
         if (winningTeam) {
           // Check if this player is already assigned to this team; if so, skip
           // purse update and insert to avoid double effects from multiple clients.
           const { data: existingTp } = await supabase
             .from("team_players")
             .select("id")
-            .eq("team_id", winningBid.team_id)
-            .eq("player_id", winningBid.player_id)
+            .eq("team_id", winningTeamId)
+            .eq("player_id", claimed.current_player_id)
             .maybeSingle();
 
           if (!existingTp) {
             const newPurse =
-              Number(winningTeam.purse_remaining) - Number(winningBid.amount);
+              Number(winningTeam.purse_remaining) - Number(winningAmount);
 
             await supabase.from("team_players").insert({
-              team_id: winningBid.team_id,
-              player_id: winningBid.player_id,
-              price: winningBid.amount
+              team_id: winningTeamId,
+              player_id: claimed.current_player_id,
+              price: winningAmount
             });
 
             await supabase
               .from("teams")
               .update({ purse_remaining: newPurse })
-              .eq("id", winningBid.team_id);
+              .eq("id", winningTeamId);
           }
         }
       }
+
+      // Mark player as sold/processed so they never re-appear.
+      await supabase
+        .from("players")
+        .update({ is_sold: true })
+        .eq("id", claimed.current_player_id);
 
       const teamIds = roomTeams.map((t) => t.id);
       const { data: allPlayers } = await supabase
@@ -472,18 +531,15 @@ export default function AuctionPage() {
         .select("*")
         .returns<Player[]>();
 
+      const nextAvailable = allPlayers ? pickNextByPriceThenRole(allPlayers) : null;
+
+      const playersPerTeam: Record<string, number> = {};
       const { data: used } = await supabase
         .from("team_players")
         .select("player_id, team_id")
         .in("team_id", teamIds)
         .returns<TeamPlayer[]>();
 
-      const usedIds = new Set((used ?? []).map((tp) => tp.player_id));
-      const nextAvailable = allPlayers
-        ? pickNextByBasePrice(allPlayers, usedIds)
-        : null;
-
-      const playersPerTeam: Record<string, number> = {};
       for (const tp of used ?? []) {
         playersPerTeam[tp.team_id] = (playersPerTeam[tp.team_id] ?? 0) + 1;
       }
@@ -497,7 +553,13 @@ export default function AuctionPage() {
       if (!nextAvailable || allSquadsFull) {
         await supabase
           .from("rooms")
-          .update({ status: "finished", current_player_id: null, bid_end_time: null })
+          .update({
+            status: "finished",
+            current_player_id: null,
+            current_bid: null,
+            current_bid_team_id: null,
+            bid_end_time: null
+          })
           .eq("id", currentRoom.id);
         await computeWinners(currentRoom);
       } else {
@@ -509,6 +571,8 @@ export default function AuctionPage() {
           .from("rooms")
           .update({
             current_player_id: nextAvailable.id,
+            current_bid: Number(nextAvailable.base_price),
+            current_bid_team_id: null,
             bid_end_time: bidEnd
           })
           .eq("id", currentRoom.id);
@@ -554,16 +618,90 @@ export default function AuctionPage() {
 
     for (const team of roomTeams) {
       const teamTps = (tps ?? []).filter((tp) => tp.team_id === team.id);
-      let score = 0;
+      const squadSize = teamTps.length;
+
+      // Count roles, overseas, uncapped
+      let bat = 0;
+      let bowl = 0;
+      let ar = 0;
+      let wk = 0;
+      let overseas = 0;
+      let uncapped = 0;
+
+      let playerStrength = 0;
+
       for (const tp of teamTps) {
         const p = playerMap.get(tp.player_id);
         if (!p) continue;
-        score +=
-          p.batting_rating * 1 +
-          p.bowling_rating * 1 +
-          p.fielding_rating * 0.5;
+
+        // Player strength: prefer overall_rating if provided, else derive from sub-ratings
+        if (p.overall_rating != null) {
+          playerStrength += Number(p.overall_rating);
+        } else {
+          playerStrength +=
+            p.batting_rating * 1 + p.bowling_rating * 1 + p.fielding_rating * 0.5;
+        }
+
+        // Role counts
+        switch (p.role) {
+          case "BAT":
+            bat++;
+            break;
+          case "BOWL":
+            bowl++;
+            break;
+          case "AR":
+            ar++;
+            break;
+          case "WK":
+            wk++;
+            break;
+        }
+
+        // Overseas
+        const country = (p.country ?? "").toLowerCase();
+        if (country && country !== "india") {
+          overseas++;
+        }
+
+        // Uncapped
+        const capped = (p.capped_status ?? "").toLowerCase();
+        if (capped.includes("uncapped")) {
+          uncapped++;
+        }
       }
-      scores.push({ teamId: team.id, teamName: team.team_name, score });
+
+      // Squad Balance Bonus / Penalty
+      const validSquadSize = squadSize >= 18 && squadSize <= 25;
+      const validRoles =
+        bat >= 7 &&
+        bat <= 12 &&
+        bowl >= 6 &&
+        bowl <= 10 &&
+        ar >= 3 &&
+        ar <= 6 &&
+        wk >= 2 &&
+        wk <= 4 &&
+        overseas <= 8 &&
+        uncapped >= 6;
+
+      let squadBonus = 0;
+      if (validSquadSize && validRoles) {
+        squadBonus += 150;
+      } else {
+        squadBonus -= 150;
+      }
+
+      // Budget Efficiency Bonus
+      const remainingPurse = Number(team.purse_remaining ?? 0);
+      const budgetBonus = remainingPurse * 3;
+
+      // Uncapped Player Bonus
+      const uncappedBonus = uncapped >= 6 ? 60 : 0;
+
+      const finalScore = playerStrength + squadBonus + budgetBonus + uncappedBonus;
+
+      scores.push({ teamId: team.id, teamName: team.team_name, score: finalScore });
     }
 
     if (!scores.length) return;
@@ -633,7 +771,7 @@ export default function AuctionPage() {
     setError(null);
     setPlacingBid(true);
     try {
-      const base = highestBid ? Number(highestBid.amount) : Number(currentPlayer.base_price);
+      const base = Number(room.current_bid ?? currentPlayer.base_price);
       const nextAmount = base + increment;
       if (nextAmount > Number(myTeam.purse_remaining)) {
         setError("Not enough purse remaining for this bid.");
@@ -648,6 +786,20 @@ export default function AuctionPage() {
       });
 
       if (bidErr) throw bidErr;
+
+      // Reset timer and track current highest bid in the room.
+      const bidEnd = new Date(
+        Date.now() + currentRoomTimerSeconds(room) * 1000
+      ).toISOString();
+
+      await supabase
+        .from("rooms")
+        .update({
+          current_bid: nextAmount,
+          current_bid_team_id: myTeam.id,
+          bid_end_time: bidEnd
+        })
+        .eq("id", roomId);
     } catch (e: any) {
       console.error(e);
       setError(e.message ?? "Failed to place bid.");
@@ -768,6 +920,19 @@ export default function AuctionPage() {
               <p className="font-mono text-lg font-semibold text-emerald-400">
                 {formatRemaining(remainingMs)}
               </p>
+              {room.current_bid != null && (
+                <p className="mt-1 text-[11px] text-slate-400">
+                  Current bid:{" "}
+                  <span className="font-semibold text-emerald-300">
+                    {Number(room.current_bid).toFixed(2)} Cr
+                  </span>{" "}
+                  · Leading:{" "}
+                  <span className="font-medium text-slate-100">
+                    {teams.find((t) => t.id === room.current_bid_team_id)
+                      ?.team_name ?? "—"}
+                  </span>
+                </p>
+              )}
             </div>
           </header>
 
@@ -792,16 +957,16 @@ export default function AuctionPage() {
 
               <div className="space-y-2 border-t border-slate-800 pt-3">
                 <p className="text-[11px] text-slate-400">Highest bid</p>
-                {highestBid ? (
+                {room.current_bid_team_id ? (
                   <div className="flex items-center justify-between text-xs">
                     <span className="font-semibold text-emerald-400">
-                      {Number(highestBid.amount).toFixed(2)} Cr
+                      {Number(room.current_bid ?? 0).toFixed(2)} Cr
                     </span>
                     <span className="text-slate-400">
                       By{" "}
                       <span className="font-medium text-slate-50">
                         {
-                          teams.find((t) => t.id === highestBid.team_id)
+                          teams.find((t) => t.id === room.current_bid_team_id)
                             ?.team_name
                         }
                       </span>
